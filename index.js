@@ -20,7 +20,8 @@ import { randomBytes } from "node:crypto";
 
 const MODELS_URL = "https://opencode.ai/inference/go/v1/models";
 const DEFAULT_PROXY = "http://127.0.0.1:7897";
-const REFRESH_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const DEFAULT_REFRESH_HOURS = 12;
+const MAX_REFRESH_HOURS = 24 * 24; // 24 days, below setInterval's max delay
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
 const LOG_LIMIT_BYTES = 256 * 1024;
 
@@ -58,11 +59,13 @@ const store =
   globalThis[STORE_KEY] ||
   (globalThis[STORE_KEY] = {
     proxy: DEFAULT_PROXY,
+    refreshHours: DEFAULT_REFRESH_HOURS,
     limited: [],
     limitedSet: new Set(),
     relay: null,
     refs: 0,
     timer: null,
+    timerHours: 0,
     refreshing: null,
   });
 
@@ -166,6 +169,7 @@ async function refresh() {
       store.limitedSet = new Set(ids);
       const cfg = readConfig();
       cfg.proxy = store.proxy;
+      cfg.refreshIntervalHours = store.refreshHours;
       cfg.limitedModels = ids;
       cfg.updatedAt = new Date().toISOString();
       writeConfig(cfg);
@@ -367,10 +371,39 @@ async function onHttpRequest(event) {
   }
 }
 
+function normalizeRefreshHours(value) {
+  if (value === undefined || value === null || value === "") {
+    return DEFAULT_REFRESH_HOURS;
+  }
+  const hours = Number(value);
+  if (!Number.isFinite(hours) || hours < 0) return DEFAULT_REFRESH_HOURS;
+  return Math.min(hours, MAX_REFRESH_HOURS);
+}
+
+function scheduleRefresh() {
+  if (store.refreshHours <= 0) {
+    if (store.timer) clearInterval(store.timer);
+    store.timer = null;
+    store.timerHours = 0;
+    return;
+  }
+  if (store.timer && store.timerHours === store.refreshHours) return;
+  if (store.timer) clearInterval(store.timer);
+  store.timerHours = store.refreshHours;
+  store.timer = setInterval(() => {
+    void refresh().catch((e) => log("refresh error:", e?.message));
+  }, store.refreshHours * 60 * 60 * 1000);
+  // Do not keep a process alive just for the refresh timer.
+  store.timer.unref?.();
+}
+
 async function setup(ctx) {
   const optionProxy = ctx?.options?.proxy || ctx?.options?.proxyUrl;
   const cfg = readConfig();
   store.proxy = optionProxy || cfg.proxy || store.proxy || DEFAULT_PROXY;
+  store.refreshHours = normalizeRefreshHours(
+    ctx?.options?.refreshIntervalHours ?? cfg.refreshIntervalHours,
+  );
 
   store.refs += 1;
 
@@ -382,13 +415,17 @@ async function setup(ctx) {
 
   await refresh();
 
-  if (!store.timer) {
-    store.timer = setInterval(() => {
-      void refresh().catch((e) => log("refresh error:", e?.message));
-    }, REFRESH_INTERVAL_MS);
-    // Do not keep a process alive just for the refresh timer.
-    store.timer.unref?.();
+  const current = readConfig();
+  if (
+    current.proxy !== store.proxy ||
+    current.refreshIntervalHours !== store.refreshHours
+  ) {
+    current.proxy = store.proxy;
+    current.refreshIntervalHours = store.refreshHours;
+    writeConfig(current);
   }
+
+  scheduleRefresh();
 
   let registration;
   try {
@@ -398,7 +435,7 @@ async function setup(ctx) {
   }
 
   log(
-    `active: proxy=${store.proxy} limited=${store.limited.length} relay=${
+    `active: proxy=${store.proxy} refresh=${store.refreshHours}h limited=${store.limited.length} relay=${
       store.relay ? store.relay.port : "off"
     }`,
   );
@@ -413,6 +450,7 @@ async function setup(ctx) {
     if (store.refs > 0) return;
     if (store.timer) clearInterval(store.timer);
     store.timer = null;
+    store.timerHours = 0;
     stopRelay();
   };
 }

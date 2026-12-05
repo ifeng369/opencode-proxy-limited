@@ -54,6 +54,7 @@ Generated at `~/.config/opencode/model-proxy.json`
 ```json
 {
   "proxy": "http://127.0.0.1:7897",
+  "refreshIntervalHours": 12,
   "limitedModels": [
     "muse-spark-1.2-contributor",
     "muse-spark-1.3-contributor",
@@ -64,14 +65,18 @@ Generated at `~/.config/opencode/model-proxy.json`
 }
 ```
 
-Edit `proxy` to change the proxy address (default `http://127.0.0.1:7897`), then
-restart OpenCode. The `proxy` option in `opencode.json` takes priority.
+Edit `proxy` to change the proxy address (default `http://127.0.0.1:7897`), and
+`refreshIntervalHours` to change how often the model list is refreshed (default
+`12`, unit: hours; set `0` to disable periodic refresh). Restart OpenCode after
+editing. The same keys can be passed as plugin `options` in `opencode.json`, and
+those take priority.
 
 ## How it works
 
 1. On startup the plugin fetches the model list and extracts models whose
-   `go.limited_regions === true`. It refreshes every 12 hours and falls back to
-   the cached list if the network request fails.
+   `go.limited_regions === true`. It refreshes every `refreshIntervalHours`
+   (default 12 hours) and falls back to the cached list if the network request
+   fails.
 2. It registers a `session.http.request` hook. When the model id is in the
    limited list, the request is rewritten to a loopback relay on `127.0.0.1`.
 3. The relay forwards the original URL, method, headers and body through Bun's
