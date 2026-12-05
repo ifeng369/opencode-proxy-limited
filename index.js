@@ -1,19 +1,70 @@
 // OpenCode V2 plugin: automatically route limited_regions:true models through a proxy.
-// - Fetches https://opencode.ai/inference/go/v1/models at startup (and periodically).
-// - Extracts models where go.limited_regions === true.
-// - Persists a config file with the proxy URL (default http://127.0.0.1:7897) and the list.
-// - Overrides fetch so requests to opencode.ai whose body references a limited model
-//   are sent through the configured proxy (Bun fetch `proxy` option).
+//
+// Why a local relay?
+//   OpenCode talks to every OpenCode Go model through the same host (opencode.ai),
+//   so a domain-level proxy rule cannot separate limited models. This plugin uses
+//   the documented `session.http.request` hook to rewrite only requests for models
+//   whose id appears in `go.limited_regions === true`, sending them to a tiny
+//   loopback relay. The relay forwards the original request with Bun's fetch
+//   `{ proxy }` option, so streaming responses (SSE) are preserved.
+//
+// It fetches https://opencode.ai/inference/go/v1/models at startup and every
+// 12 hours, then persists the proxy URL and the limited model list to
+// %APPDATA%/opencode/model-proxy.json (or ~/.config/opencode/...).
 
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
+import { randomBytes } from "node:crypto";
 
 const MODELS_URL = "https://opencode.ai/inference/go/v1/models";
 const DEFAULT_PROXY = "http://127.0.0.1:7897";
-const REFRESH_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
+const REFRESH_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const MAX_BODY_BYTES = 64 * 1024 * 1024;
+const LOG_LIMIT_BYTES = 256 * 1024;
 
-const originalFetch = globalThis.fetch;
+const originalFetch = globalThis.fetch.bind(globalThis);
+
+const REQUEST_HOP_HEADERS = new Set([
+  "host",
+  "connection",
+  "content-length",
+  "transfer-encoding",
+  "keep-alive",
+  "proxy-connection",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "upgrade",
+  "accept-encoding",
+]);
+
+const RESPONSE_HOP_HEADERS = new Set([
+  "connection",
+  "content-encoding",
+  "content-length",
+  "transfer-encoding",
+  "keep-alive",
+  "proxy-connection",
+]);
+
+const STORE_KEY = Symbol.for("opencode-model-proxy-limited.store");
+
+// Shared by every plugin instance in this server process (OpenCode loads one
+// instance per project), so one relay and one refresh timer serve them all.
+const store =
+  globalThis[STORE_KEY] ||
+  (globalThis[STORE_KEY] = {
+    proxy: DEFAULT_PROXY,
+    limited: [],
+    limitedSet: new Set(),
+    relay: null,
+    refs: 0,
+    timer: null,
+    refreshing: null,
+  });
 
 function configPath() {
   const base =
@@ -23,16 +74,35 @@ function configPath() {
   return path.join(base, "opencode", "model-proxy.json");
 }
 
+function logPath() {
+  return path.join(path.dirname(configPath()), "model-proxy.log");
+}
+
+function log(...args) {
+  try {
+    const p = logPath();
+    if (fs.existsSync(p) && fs.statSync(p).size > LOG_LIMIT_BYTES) {
+      fs.writeFileSync(p, "", "utf8");
+    }
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    const line = `${new Date().toISOString()} ${args
+      .map((value) => (typeof value === "string" ? value : JSON.stringify(value)))
+      .join(" ")}\n`;
+    fs.appendFileSync(p, line, "utf8");
+  } catch {
+    // Logging must never break model requests.
+  }
+}
+
 function readConfig() {
   const p = configPath();
   try {
     if (fs.existsSync(p)) {
-      const raw = fs.readFileSync(p, "utf8");
-      const parsed = JSON.parse(raw);
+      const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
       return parsed && typeof parsed === "object" ? parsed : {};
     }
   } catch (e) {
-    console.warn("[model-proxy] failed to read config:", e?.message);
+    log("config read failed:", e?.message);
   }
   return {};
 }
@@ -43,158 +113,308 @@ function writeConfig(cfg) {
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + "\n", "utf8");
   } catch (e) {
-    console.warn("[model-proxy] failed to write config:", e?.message);
+    log("config write failed:", e?.message);
   }
 }
 
-async function fetchLimitedModels() {
+function isAllowedTarget(target) {
+  if (!(target instanceof URL)) return false;
+  if (target.protocol !== "https:") return false;
+  const host = target.hostname.toLowerCase();
+  return host === "opencode.ai" || host.endsWith(".opencode.ai");
+}
+
+async function fetchModels(proxy) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
   try {
-    const controller = new AbortController();
-    const t = setTimeout(() => controller.abort(), 15000);
-    const res = await originalFetch(MODELS_URL, {
-      headers: { "User-Agent": "Mozilla/5.0" },
+    const options = {
+      headers: { "user-agent": "opencode-model-proxy-limited" },
       signal: controller.signal,
-    });
-    clearTimeout(t);
+    };
+    if (proxy) options.proxy = proxy;
+    const res = await originalFetch(MODELS_URL, options);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    const ids = (data?.data || [])
-      .filter((m) => m?.go?.limited_regions === true)
-      .map((m) => m.id)
-      .filter(Boolean);
-    return ids;
-  } catch (e) {
-    console.warn("[model-proxy] fetch limited models failed:", e?.message);
-    return null;
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-// Mutable shared state read by the fetch wrapper at call time.
-const state = {
-  proxy: DEFAULT_PROXY,
-  limited: [],
-};
-
-function isLimitedBody(text) {
-  if (!text) return false;
-  return state.limited.some((id) => text.includes(id));
-}
-
-function toUrl(input) {
-  if (typeof input === "string") return input;
-  if (input instanceof URL) return input.href;
-  if (input && typeof input.url === "string") return input.url;
-  return null;
-}
-
-// Override global fetch to route limited-model requests through the proxy.
-globalThis.fetch = async (input, init) => {
-  try {
-    const url = toUrl(input);
-    if (url && url.includes("opencode.ai")) {
-      let bodyText = null;
-      let newInit = init;
-
-      if (input instanceof Request) {
-        try {
-          const clone = input.clone();
-          bodyText = await clone.text();
-        } catch (_) {
-          bodyText = null;
-        }
-      }
-
-      if (init && init.body != null) {
-        if (typeof init.body === "string") {
-          bodyText = init.body;
-        } else {
-          try {
-            bodyText = await new Response(init.body).text();
-            // normalize stream body to text so it can be reused after inspection
-            init.body = bodyText;
-            newInit = init;
-          } catch (_) {
-            bodyText = null;
-          }
-        }
-      }
-
-      if (isLimitedBody(bodyText)) {
-        const proxiedInit = { ...(newInit || {}), proxy: state.proxy };
-        // Reconstruct input as URL string if it was a Request with consumed body
-        if (input instanceof Request) {
-          return originalFetch(input.url, {
-            method: input.method,
-            headers: input.headers,
-            body: bodyText != null ? bodyText : undefined,
-            ...proxiedInit,
-          });
-        }
-        return originalFetch(input, proxiedInit);
+async function refresh() {
+  if (store.refreshing) return store.refreshing;
+  store.refreshing = (async () => {
+    let data;
+    try {
+      data = await fetchModels();
+    } catch (e) {
+      log("models fetch (direct) failed:", e?.message, "- retrying through proxy");
+      try {
+        data = await fetchModels(store.proxy);
+      } catch (e2) {
+        log("models fetch (proxy) failed:", e2?.message);
       }
     }
+
+    const ids = (data?.data || [])
+      .filter((model) => model?.go?.limited_regions === true)
+      .map((model) => model?.id)
+      .filter((id) => typeof id === "string" && id.length > 0);
+
+    if (ids.length > 0) {
+      store.limited = ids;
+      store.limitedSet = new Set(ids);
+      const cfg = readConfig();
+      cfg.proxy = store.proxy;
+      cfg.limitedModels = ids;
+      cfg.updatedAt = new Date().toISOString();
+      writeConfig(cfg);
+      log("limited models:", ids.join(", "));
+    } else {
+      const cached = readConfig().limitedModels;
+      if (Array.isArray(cached) && cached.length > 0) {
+        store.limited = cached.filter((id) => typeof id === "string");
+        store.limitedSet = new Set(store.limited);
+        log("using cached limited models:", store.limited.join(", "));
+      } else {
+        log("no limited models found");
+      }
+    }
+  })().finally(() => {
+    store.refreshing = null;
+  });
+  return store.refreshing;
+}
+
+async function handleRelay(req, res, nonce) {
+  const controller = new AbortController();
+  res.on("close", () => {
+    if (!res.writableEnded) controller.abort();
+  });
+
+  try {
+    if (req.headers["x-model-proxy-token"] !== nonce) {
+      res.writeHead(403, { "content-type": "text/plain; charset=utf-8" });
+      res.end("forbidden");
+      return;
+    }
+
+    const rawTarget = req.headers["x-model-proxy-target"];
+    if (typeof rawTarget !== "string") {
+      res.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+      res.end("missing target");
+      return;
+    }
+
+    let target;
+    try {
+      target = new URL(rawTarget);
+    } catch {
+      res.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+      res.end("bad target");
+      return;
+    }
+    if (!isAllowedTarget(target)) {
+      res.writeHead(403, { "content-type": "text/plain; charset=utf-8" });
+      res.end("target not allowed");
+      return;
+    }
+
+    const headers = new Headers();
+    for (const [key, value] of Object.entries(req.headers)) {
+      if (REQUEST_HOP_HEADERS.has(key) || key.startsWith("x-model-proxy-")) continue;
+      if (Array.isArray(value)) {
+        for (const item of value) headers.append(key, item);
+      } else if (value !== undefined) {
+        headers.set(key, value);
+      }
+    }
+    headers.set("accept-encoding", "identity");
+
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        res.writeHead(413, { "content-type": "text/plain; charset=utf-8" });
+        res.end("request body too large");
+        controller.abort();
+        return;
+      }
+      chunks.push(chunk);
+    }
+
+    const hasBody = req.method !== "GET" && req.method !== "HEAD";
+    const upstream = await originalFetch(target.href, {
+      method: req.method,
+      headers,
+      body: hasBody && chunks.length > 0 ? Buffer.concat(chunks) : undefined,
+      proxy: store.proxy,
+      signal: controller.signal,
+      redirect: "follow",
+    });
+
+    res.statusCode = upstream.status;
+    if (upstream.statusText) res.statusMessage = upstream.statusText;
+    upstream.headers.forEach((value, key) => {
+      if (RESPONSE_HOP_HEADERS.has(key) || key === "set-cookie") return;
+      try {
+        res.setHeader(key, value);
+      } catch {
+        // Ignore headers Node refuses to forward.
+      }
+    });
+    const cookies =
+      typeof upstream.headers.getSetCookie === "function" ? upstream.headers.getSetCookie() : [];
+    if (cookies.length > 0) res.setHeader("set-cookie", cookies);
+
+    res.flushHeaders?.();
+    if (upstream.body) {
+      for await (const chunk of upstream.body) {
+        if (res.destroyed) break;
+        if (!res.write(chunk)) {
+          await new Promise((resolve) => res.once("drain", resolve));
+        }
+      }
+    }
+    res.end();
   } catch (e) {
-    console.warn("[model-proxy] fetch wrapper error:", e?.message);
+    if (controller.signal.aborted) return;
+    log("relay error:", e?.message);
+    if (!res.headersSent) {
+      res.statusCode = 502;
+      res.setHeader("content-type", "text/plain; charset=utf-8");
+    }
+    if (!res.writableEnded) res.end(`relay error: ${e?.message || e}`);
   }
-  return originalFetch(input, init);
-};
+}
+
+function startRelay() {
+  if (store.relay) return Promise.resolve(store.relay);
+
+  const nonce = randomBytes(16).toString("hex");
+  const server = http.createServer((req, res) => {
+    void handleRelay(req, res, nonce);
+  });
+  server.on("clientError", (_error, socket) => socket.destroy());
+
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      store.relay = { server, port, nonce };
+      log(`relay listening on 127.0.0.1:${port}`);
+      resolve(store.relay);
+    });
+  });
+}
+
+function stopRelay() {
+  const relay = store.relay;
+  store.relay = null;
+  if (!relay) return;
+  try {
+    relay.server.close();
+  } catch {
+    // Already closed.
+  }
+  log("relay stopped");
+}
+
+async function onHttpRequest(event) {
+  try {
+    const modelID = event?.model?.id;
+    if (!modelID || !store.limitedSet.has(modelID)) return;
+
+    const relay = store.relay;
+    if (!relay || !relay.port) {
+      log("skip (relay unavailable):", modelID);
+      return;
+    }
+
+    const request = event.request;
+    const target = new URL(request.url);
+    if (!isAllowedTarget(target)) {
+      log("skip (non-opencode target):", modelID, target.host);
+      return;
+    }
+
+    // OpenCode replaces a rewritten request's body with a buffered copy, so
+    // clone (not consume) the original body to keep the request safe on error.
+    const body = request.body ? await request.clone().arrayBuffer() : undefined;
+
+    const headers = new Headers(request.headers);
+    headers.set("x-model-proxy-target", request.url);
+    headers.set("x-model-proxy-token", relay.nonce);
+    headers.delete("host");
+    headers.delete("content-length");
+    headers.delete("connection");
+    headers.delete("transfer-encoding");
+    headers.delete("accept-encoding");
+
+    event.request = new Request(`http://127.0.0.1:${relay.port}/`, {
+      method: request.method,
+      headers,
+      body: body && body.byteLength > 0 ? body : undefined,
+      // Bun/Node need this when a body is supplied.
+      duplex: "half",
+    });
+
+    log("route:", modelID, request.method, target.pathname);
+  } catch (e) {
+    log("hook error:", e?.message);
+  }
+}
 
 async function setup(ctx) {
-  // Options from opencode.json: { "proxy": "..." } etc.
-  const optProxy = ctx?.options?.proxy || ctx?.options?.proxyUrl;
+  const optionProxy = ctx?.options?.proxy || ctx?.options?.proxyUrl;
   const cfg = readConfig();
-  if (optProxy) cfg.proxy = optProxy;
-  if (!cfg.proxy) cfg.proxy = DEFAULT_PROXY;
-  state.proxy = cfg.proxy;
+  store.proxy = optionProxy || cfg.proxy || store.proxy || DEFAULT_PROXY;
 
-  // Fetch + refresh limited list
-  const refresh = async () => {
-    const ids = await fetchLimitedModels();
-    if (Array.isArray(ids)) {
-      state.limited = ids;
-      const current = readConfig();
-      current.proxy = current.proxy || state.proxy;
-      current.limitedModels = ids;
-      current.updatedAt = new Date().toISOString();
-      writeConfig(current);
-      state.proxy = current.proxy || state.proxy;
-      console.log("[model-proxy] limited models:", ids.join(", ") || "(none)");
-    } else {
-      // fall back to cached
-      const current = readConfig();
-      if (Array.isArray(current.limitedModels)) {
-        state.limited = current.limitedModels;
-        if (current.proxy) state.proxy = current.proxy;
-        console.log("[model-proxy] using cached limited models:", state.limited.join(", ") || "(none)");
-      }
-    }
-  };
+  store.refs += 1;
+
+  try {
+    await startRelay();
+  } catch (e) {
+    log("relay start failed:", e?.message);
+  }
 
   await refresh();
 
-  // periodic refresh
-  const timer = setInterval(() => {
-    refresh().catch((e) => console.warn("[model-proxy] refresh error:", e?.message));
-  }, REFRESH_INTERVAL_MS);
+  if (!store.timer) {
+    store.timer = setInterval(() => {
+      void refresh().catch((e) => log("refresh error:", e?.message));
+    }, REFRESH_INTERVAL_MS);
+    // Do not keep a process alive just for the refresh timer.
+    store.timer.unref?.();
+  }
 
-  // Optional: http.request hook for observability
+  let registration;
   try {
-    if (ctx?.session?.hook) {
-      await ctx.session.hook("http.request", (event) => {
-        try {
-          // best-effort detection; no transport change here (fetch wrapper handles proxy)
-          const r = event?.request;
-          if (r && r.url && r.url.includes("opencode.ai")) {
-            // clone body lazily not possible sync; skip
-          }
-        } catch (_) {}
-      });
+    registration = await ctx?.session?.hook?.("http.request", onHttpRequest);
+  } catch (e) {
+    log("hook registration failed:", e?.message);
+  }
+
+  log(
+    `active: proxy=${store.proxy} limited=${store.limited.length} relay=${
+      store.relay ? store.relay.port : "off"
+    }`,
+  );
+
+  return () => {
+    try {
+      void registration?.dispose?.();
+    } catch {
+      // Already disposed.
     }
-  } catch (_) {}
-
-  console.log(`[model-proxy] active: proxy=${state.proxy} limited=${state.limited.length}`);
-
-  return () => clearInterval(timer);
+    store.refs -= 1;
+    if (store.refs > 0) return;
+    if (store.timer) clearInterval(store.timer);
+    store.timer = null;
+    stopRelay();
+  };
 }
 
 export default { id: "model-proxy-limited", setup };
