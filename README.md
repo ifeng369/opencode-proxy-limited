@@ -13,7 +13,7 @@ keep working.
 
 ```jsonc
 {
-  "plugins": ["github:ifeng369/opencode-model-proxy"]
+  "plugins": ["github:ifeng369/opencode-proxy-limited"]
 }
 ```
 
@@ -23,7 +23,7 @@ Or with options:
 {
   "plugins": [
     {
-      "package": "github:ifeng369/opencode-model-proxy",
+      "package": "github:ifeng369/opencode-proxy-limited",
       "options": { "proxy": "http://127.0.0.1:7897" }
     }
   ]
