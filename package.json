@@ -1,5 +1,5 @@
 {
-  "name": "opencode-model-proxy-limited",
+  "name": "opencode-proxy-limited",
   "version": "1.2.0",
   "description": "OpenCode V2 plugin: route limited_regions:true models through a proxy",
   "repository": {

@@ -51,7 +51,7 @@ const RESPONSE_HOP_HEADERS = new Set([
   "proxy-connection",
 ]);
 
-const STORE_KEY = Symbol.for("opencode-model-proxy-limited.store");
+const STORE_KEY = Symbol.for("opencode-proxy-limited.store");
 
 // Shared by every plugin instance in this server process (OpenCode loads one
 // instance per project), so one relay and one refresh timer serve them all.
@@ -132,7 +132,7 @@ async function fetchModels(proxy) {
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
     const options = {
-      headers: { "user-agent": "opencode-model-proxy-limited" },
+      headers: { "user-agent": "opencode-proxy-limited" },
       signal: controller.signal,
     };
     if (proxy) options.proxy = proxy;
@@ -455,4 +455,4 @@ async function setup(ctx) {
   };
 }
 
-export default { id: "model-proxy-limited", setup };
+export default { id: "opencode-proxy-limited", setup };

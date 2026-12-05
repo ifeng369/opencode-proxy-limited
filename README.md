@@ -1,4 +1,4 @@
-# opencode-model-proxy-limited
+# opencode-proxy-limited
 
 OpenCode V2 plugin that automatically routes models with `limited_regions: true`
 (from https://opencode.ai/inference/go/v1/models) through a configurable proxy.
