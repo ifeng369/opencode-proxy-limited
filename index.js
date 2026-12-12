@@ -8,6 +8,15 @@
 //   loopback relay. The relay forwards the original request with Bun's fetch
 //   `{ proxy }` option, so streaming responses (SSE) are preserved.
 //
+// WebSocket models:
+//   Some OpenAI-style models (for example the Muse models) are spoken to over a
+//   WebSocket instead of HTTP. HTTP hooks never see that traffic, so the plugin
+//   also registers `experimental.ws.handshake` and rewrites the handshake URL of
+//   limited models to a loopback WebSocket relay. The relay opens the upstream
+//   socket with Bun's `new WebSocket(url, { proxy })` and pipes frames both ways.
+//   If anything in the WS path fails, OpenCode falls back to HTTP, which the
+//   `http.request` relay already covers.
+//
 // It fetches https://opencode.ai/inference/go/v1/models at startup and every
 // 12 hours, then persists the proxy URL and the limited model list to
 // %APPDATA%/opencode/model-proxy.json (or ~/.config/opencode/...).
@@ -23,6 +32,7 @@ const DEFAULT_PROXY = "http://127.0.0.1:7897";
 const DEFAULT_REFRESH_HOURS = 12;
 const MAX_REFRESH_HOURS = 24 * 24; // 24 days, below setInterval's max delay
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
+const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const LOG_LIMIT_BYTES = 256 * 1024;
 
 const originalFetch = globalThis.fetch.bind(globalThis);
@@ -51,6 +61,23 @@ const RESPONSE_HOP_HEADERS = new Set([
   "proxy-connection",
 ]);
 
+// Handshake headers that must not be copied to the upstream socket; Bun's
+// WebSocket client generates its own key, version, extension and upgrade headers.
+const WS_CONNECT_HEADERS = new Set([
+  "host",
+  "connection",
+  "keep-alive",
+  "proxy-connection",
+  "upgrade",
+  "sec-websocket-key",
+  "sec-websocket-version",
+  "sec-websocket-extensions",
+  "sec-websocket-accept",
+  "sec-websocket-protocol",
+  "content-length",
+  "transfer-encoding",
+]);
+
 const STORE_KEY = Symbol.for("opencode-proxy-limited.store");
 
 // Shared by every plugin instance in this server process (OpenCode loads one
@@ -63,6 +90,7 @@ const store =
     limited: [],
     limitedSet: new Set(),
     relay: null,
+    wsRelay: null,
     refs: 0,
     timer: null,
     timerHours: 0,
@@ -123,6 +151,13 @@ function writeConfig(cfg) {
 function isAllowedTarget(target) {
   if (!(target instanceof URL)) return false;
   if (target.protocol !== "https:") return false;
+  const host = target.hostname.toLowerCase();
+  return host === "opencode.ai" || host.endsWith(".opencode.ai");
+}
+
+function isAllowedWsTarget(target) {
+  if (!(target instanceof URL)) return false;
+  if (target.protocol !== "wss:") return false;
   const host = target.hostname.toLowerCase();
   return host === "opencode.ai" || host.endsWith(".opencode.ai");
 }
@@ -332,6 +367,168 @@ function stopRelay() {
   log("relay stopped");
 }
 
+function closeSocket(socket, code, reason) {
+  // 1005/1006 are reserved and cannot be sent on the wire.
+  const valid = Number.isInteger(code) && code !== 1005 && code !== 1006 ? code : undefined;
+  const text = typeof reason === "string" ? reason.slice(0, 120) : undefined;
+  try {
+    if (valid === undefined) socket.close();
+    else socket.close(valid, text);
+  } catch {
+    try {
+      socket.close();
+    } catch {
+      // Already closed.
+    }
+  }
+}
+
+function startWsRelay() {
+  if (store.wsRelay) return Promise.resolve(store.wsRelay);
+
+  const BunRuntime = globalThis.Bun;
+  if (!BunRuntime || typeof BunRuntime.serve !== "function") {
+    log("ws relay unavailable: Bun.serve not found");
+    return Promise.resolve(null);
+  }
+
+  const nonce = randomBytes(16).toString("hex");
+  let server;
+  try {
+    server = BunRuntime.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, srv) {
+        let url;
+        try {
+          url = new URL(req.url);
+        } catch {
+          return new Response("bad request", { status: 400 });
+        }
+        if (url.pathname !== "/ws") return new Response("not found", { status: 404 });
+        if (url.searchParams.get("token") !== nonce) return new Response("forbidden", { status: 403 });
+
+        let target;
+        try {
+          target = new URL(url.searchParams.get("target") || "");
+        } catch {
+          return new Response("bad target", { status: 400 });
+        }
+        if (!isAllowedWsTarget(target)) return new Response("target not allowed", { status: 403 });
+
+        const headers = {};
+        for (const [key, value] of req.headers) {
+          if (WS_CONNECT_HEADERS.has(key) || key.startsWith("x-model-proxy-")) continue;
+          headers[key] = value;
+        }
+
+        const upgraded = srv.upgrade(req, {
+          data: { target: target.href, headers, upstream: null, pending: [], closed: false },
+        });
+        return upgraded ? undefined : new Response("upgrade failed", { status: 400 });
+      },
+      websocket: {
+        perMessageDeflate: false,
+        maxPayloadLength: MAX_FRAME_BYTES,
+        open(socket) {
+          const data = socket.data;
+          log("ws.connect:", data.target);
+
+          const Websocket = globalThis.WebSocket;
+          if (typeof Websocket !== "function") {
+            log("ws upstream unavailable: WebSocket not found");
+            closeSocket(socket, 1011, "upstream unavailable");
+            return;
+          }
+
+          let upstream;
+          try {
+            upstream = new Websocket(data.target, {
+              headers: data.headers,
+              proxy: store.proxy,
+              perMessageDeflate: false,
+            });
+          } catch (e) {
+            log("ws upstream construct failed:", e?.message);
+            closeSocket(socket, 1011, "upstream failed");
+            return;
+          }
+          data.upstream = upstream;
+
+          upstream.addEventListener("open", () => {
+            log("ws.open:", data.target);
+            for (const frame of data.pending) {
+              try {
+                upstream.send(frame);
+              } catch (e) {
+                log("ws pending send failed:", e?.message);
+              }
+            }
+            data.pending = [];
+          });
+          upstream.addEventListener("message", (event) => {
+            if (data.closed) return;
+            try {
+              socket.send(event.data);
+            } catch (e) {
+              log("ws forward failed:", e?.message);
+            }
+          });
+          upstream.addEventListener("close", (event) => {
+            log("ws upstream closed:", event.code, event.reason || "");
+            data.closed = true;
+            closeSocket(socket, event.code, event.reason);
+          });
+          upstream.addEventListener("error", (event) => {
+            log("ws upstream error:", event?.message ?? "error");
+          });
+        },
+        message(socket, message) {
+          const data = socket.data;
+          const upstream = data.upstream;
+          if (!upstream || data.closed) return;
+          try {
+            if (upstream.readyState === 0) data.pending.push(message);
+            else if (upstream.readyState === 1) upstream.send(message);
+          } catch (e) {
+            log("ws send failed:", e?.message);
+          }
+        },
+        close(socket, code, reason) {
+          const data = socket.data;
+          data.closed = true;
+          const upstream = data.upstream;
+          if (!upstream) return;
+          try {
+            if (upstream.readyState === 0 || upstream.readyState === 1) upstream.close(code, reason);
+          } catch {
+            // Upstream already closed.
+          }
+        },
+      },
+    });
+  } catch (e) {
+    log("ws relay start failed:", e?.message);
+    return Promise.resolve(null);
+  }
+
+  store.wsRelay = { server, port: server.port, nonce };
+  log(`ws relay listening on 127.0.0.1:${server.port}`);
+  return Promise.resolve(store.wsRelay);
+}
+
+function stopWsRelay() {
+  const relay = store.wsRelay;
+  store.wsRelay = null;
+  if (!relay) return;
+  try {
+    relay.server.stop(true);
+  } catch {
+    // Already stopped.
+  }
+  log("ws relay stopped");
+}
+
 async function onHttpResponse(event) {
   try {
     const rawUrl = event?.request?.url;
@@ -430,6 +627,41 @@ async function onHttpRequest(event) {
   }
 }
 
+async function onWsHandshake(event) {
+  try {
+    const modelID = normalizeModelId(modelIdFrom(event?.model));
+    if (!modelID) return;
+    const limited = store.limitedSet.has(modelID);
+    log("ws.handshake model:", modelID, "limited=" + limited, "url=" + (event?.url ?? "<none>"));
+    if (!limited) return;
+
+    const relay = store.wsRelay;
+    if (!relay || !relay.port) {
+      log("ws skip (relay unavailable):", modelID);
+      return;
+    }
+
+    let target;
+    try {
+      target = new URL(event.url);
+    } catch {
+      log("ws skip (bad url):", modelID);
+      return;
+    }
+    // The transport hands us ws(s):// already; accept https:// too for safety.
+    if (target.protocol === "https:") target.protocol = "wss:";
+    if (!isAllowedWsTarget(target)) {
+      log("ws skip (non-opencode target):", modelID, target.host);
+      return;
+    }
+
+    event.url = `ws://127.0.0.1:${relay.port}/ws?token=${relay.nonce}&target=${encodeURIComponent(target.href)}`;
+    log("ws.route:", modelID, target.host + target.pathname);
+  } catch (e) {
+    log("ws handshake hook error:", e?.message);
+  }
+}
+
 function normalizeRefreshHours(value) {
   if (value === undefined || value === null || value === "") {
     return DEFAULT_REFRESH_HOURS;
@@ -502,6 +734,12 @@ async function setup(ctx) {
     log("relay start failed:", e?.message);
   }
 
+  try {
+    await startWsRelay();
+  } catch (e) {
+    log("ws relay start failed:", e?.message);
+  }
+
   await refresh();
 
   const current = readConfig();
@@ -555,10 +793,19 @@ async function setup(ctx) {
     }
   }
 
+  let wsRegistration;
+  try {
+    wsRegistration = await ctx?.session?.hook?.("experimental.ws.handshake", onWsHandshake);
+    if (wsRegistration) log("registered experimental.ws.handshake hook");
+    else log("experimental.ws.handshake hook unavailable");
+  } catch (e) {
+    log("experimental.ws.handshake registration failed:", e?.message);
+  }
+
   log(
     `active: proxy=${store.proxy} refresh=${store.refreshHours}h limited=${store.limited.length} relay=${
       store.relay ? store.relay.port : "off"
-    }`,
+    } ws=${store.wsRelay ? store.wsRelay.port : "off"}`,
   );
 
   return () => {
@@ -577,12 +824,18 @@ async function setup(ctx) {
     } catch {
       // Already disposed.
     }
+    try {
+      void wsRegistration?.dispose?.();
+    } catch {
+      // Already disposed.
+    }
     store.refs -= 1;
     if (store.refs > 0) return;
     if (store.timer) clearInterval(store.timer);
     store.timer = null;
     store.timerHours = 0;
     stopRelay();
+    stopWsRelay();
   };
 }
 
