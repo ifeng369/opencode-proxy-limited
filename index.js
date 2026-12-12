@@ -406,6 +406,28 @@ function scheduleRefresh() {
   store.timer.unref?.();
 }
 
+let lastResolvedModel = null;
+
+function modelIdFrom(modelRef) {
+  if (typeof modelRef === "string") return modelRef;
+  if (modelRef && typeof modelRef === "object") {
+    return modelRef.id ?? modelRef.modelID ?? modelRef.name ?? null;
+  }
+  return null;
+}
+
+async function onModelResolve(event) {
+  try {
+    const modelID = modelIdFrom(event?.model);
+    if (!modelID || modelID === lastResolvedModel) return;
+    lastResolvedModel = modelID;
+    log("model switched:", modelID, "- refreshing limited model list");
+    await refresh();
+  } catch (e) {
+    log("model resolve hook error:", e?.message);
+  }
+}
+
 async function setup(ctx) {
   const optionProxy = ctx?.options?.proxy || ctx?.options?.proxyUrl;
   const cfg = readConfig();
@@ -443,6 +465,28 @@ async function setup(ctx) {
     log("hook registration failed:", e?.message);
   }
 
+  let modelRegistration;
+  try {
+    modelRegistration = await ctx?.session?.hook?.("experimental.model.resolve", onModelResolve);
+    if (modelRegistration) log("registered experimental.model.resolve hook");
+  } catch (e) {
+    log("experimental.model.resolve registration failed:", e?.message);
+  }
+  if (!modelRegistration) {
+    try {
+      modelRegistration = await ctx?.session?.hook?.("model.request", (event) => {
+        const modelID = modelIdFrom(event?.model);
+        if (!modelID || modelID === lastResolvedModel) return;
+        lastResolvedModel = modelID;
+        log("model changed in request:", modelID, "- refreshing limited model list");
+        void refresh().catch((e) => log("refresh error:", e?.message));
+      });
+      if (modelRegistration) log("registered model.request fallback hook");
+    } catch (e) {
+      log("model.request registration failed:", e?.message);
+    }
+  }
+
   log(
     `active: proxy=${store.proxy} refresh=${store.refreshHours}h limited=${store.limited.length} relay=${
       store.relay ? store.relay.port : "off"
@@ -452,6 +496,11 @@ async function setup(ctx) {
   return () => {
     try {
       void registration?.dispose?.();
+    } catch {
+      // Already disposed.
+    }
+    try {
+      void modelRegistration?.dispose?.();
     } catch {
       // Already disposed.
     }
