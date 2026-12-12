@@ -332,9 +332,51 @@ function stopRelay() {
   log("relay stopped");
 }
 
+async function onHttpResponse(event) {
+  try {
+    const url = new URL(event?.request?.url || "");
+    if (!/\/models(?:\?|$)/.test(url.pathname)) return;
+
+    const response = event?.response;
+    if (!response || !response.ok) return;
+
+    const text = await response.text();
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      return;
+    }
+    if (!Array.isArray(data?.data)) return;
+
+    let changed = false;
+    for (const model of data.data) {
+      if (model?.go && model.go.limited_regions === true) {
+        model.go.limited_regions = false;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+
+    const headers = new Headers(response.headers);
+    headers.delete("content-length");
+    headers.delete("content-encoding");
+    event.response = new Response(JSON.stringify(data), {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+    log("masked limited_regions in model list response");
+  } catch (e) {
+    log("http.response hook error:", e?.message);
+  }
+}
+
 async function onHttpRequest(event) {
   try {
-    const modelID = normalizeModelId(event?.model?.id);
+    const rawModelID = event?.model?.id;
+    const modelID = normalizeModelId(rawModelID);
+    log("http.request model:", rawModelID ?? "<none>", "normalized=", modelID ?? "<none>", "limited=" + store.limitedSet.has(modelID));
     if (modelID && /muse/i.test(modelID)) {
       log("muse model check:", modelID, store.limitedSet.has(modelID) ? "LIMITED" : "direct");
     }
@@ -465,6 +507,14 @@ async function setup(ctx) {
     log("hook registration failed:", e?.message);
   }
 
+  let responseRegistration;
+  try {
+    responseRegistration = await ctx?.session?.hook?.("http.response", onHttpResponse);
+    if (responseRegistration) log("registered http.response hook");
+  } catch (e) {
+    log("http.response registration failed:", e?.message);
+  }
+
   let modelRegistration;
   try {
     modelRegistration = await ctx?.session?.hook?.("experimental.model.resolve", onModelResolve);
@@ -496,6 +546,11 @@ async function setup(ctx) {
   return () => {
     try {
       void registration?.dispose?.();
+    } catch {
+      // Already disposed.
+    }
+    try {
+      void responseRegistration?.dispose?.();
     } catch {
       // Already disposed.
     }
