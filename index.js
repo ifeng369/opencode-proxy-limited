@@ -334,11 +334,16 @@ function stopRelay() {
 
 async function onHttpResponse(event) {
   try {
-    const url = new URL(event?.request?.url || "");
+    const rawUrl = event?.request?.url;
+    log("http.response:", event?.request?.method || "?", rawUrl || "<none>", "status=" + (event?.response?.status ?? "<none>"));
+    const url = new URL(rawUrl || "");
     if (!/\/models(?:\?|$)/.test(url.pathname)) return;
 
     const response = event?.response;
-    if (!response || !response.ok) return;
+    if (!response || !response.ok) {
+      log("http.response: skip non-ok or missing response");
+      return;
+    }
 
     const text = await response.text();
     let data;
@@ -356,7 +361,10 @@ async function onHttpResponse(event) {
         changed = true;
       }
     }
-    if (!changed) return;
+    if (!changed) {
+      log("http.response: no limited_regions found in", url.href);
+      return;
+    }
 
     const headers = new Headers(response.headers);
     headers.delete("content-length");
