@@ -127,6 +127,12 @@ function isAllowedTarget(target) {
   return host === "opencode.ai" || host.endsWith(".opencode.ai");
 }
 
+function normalizeModelId(id) {
+  if (typeof id !== "string" || id.length === 0) return id;
+  const slash = id.lastIndexOf("/");
+  return slash >= 0 ? id.slice(slash + 1) : id;
+}
+
 async function fetchModels(proxy) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
@@ -161,7 +167,7 @@ async function refresh() {
 
     const ids = (data?.data || [])
       .filter((model) => model?.go?.limited_regions === true)
-      .map((model) => model?.id)
+      .map((model) => normalizeModelId(model?.id))
       .filter((id) => typeof id === "string" && id.length > 0);
 
     if (ids.length > 0) {
@@ -328,7 +334,10 @@ function stopRelay() {
 
 async function onHttpRequest(event) {
   try {
-    const modelID = event?.model?.id;
+    const modelID = normalizeModelId(event?.model?.id);
+    if (modelID && /muse/i.test(modelID)) {
+      log("muse model check:", modelID, store.limitedSet.has(modelID) ? "LIMITED" : "direct");
+    }
     if (!modelID || !store.limitedSet.has(modelID)) return;
 
     const relay = store.relay;
