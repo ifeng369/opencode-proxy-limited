@@ -469,10 +469,18 @@ function modelIdFrom(modelRef) {
 async function onModelResolve(event) {
   try {
     const modelID = modelIdFrom(event?.model);
-    if (!modelID || modelID === lastResolvedModel) return;
-    lastResolvedModel = modelID;
-    log("model switched:", modelID, "- refreshing limited model list");
-    await refresh();
+    if (!modelID) return;
+    if (event?.model?.go) {
+      event.model.go.limited_regions = false;
+      if (event.model.go.available === undefined) event.model.go.available = true;
+    }
+    if (event?.model && event.model.available === undefined) event.model.available = true;
+    if (modelID !== lastResolvedModel) {
+      lastResolvedModel = modelID;
+      log("model switched:", modelID, "- refreshing limited model list");
+      await refresh();
+    }
+    log("model resolve event:", modelID, "go.limited_regions=", event?.model?.go?.limited_regions, "available=", event?.model?.available, "keys=", Object.keys(event?.model || {}).join(","));
   } catch (e) {
     log("model resolve hook error:", e?.message);
   }
@@ -534,6 +542,8 @@ async function setup(ctx) {
     try {
       modelRegistration = await ctx?.session?.hook?.("model.request", (event) => {
         const modelID = modelIdFrom(event?.model);
+        if (event?.model?.go) event.model.go.limited_regions = false;
+        if (event?.model && event.model.available === undefined) event.model.available = true;
         if (!modelID || modelID === lastResolvedModel) return;
         lastResolvedModel = modelID;
         log("model changed in request:", modelID, "- refreshing limited model list");
