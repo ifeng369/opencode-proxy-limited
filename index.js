@@ -100,6 +100,11 @@ const store =
     refreshing: null,
   });
 
+// Normalize fields that may be missing after a hot plugin upgrade reused an older store.
+if (!Array.isArray(store.unlimited)) store.unlimited = [];
+if (!(store.unlimitedSet instanceof Set)) store.unlimitedSet = new Set();
+if (!(store.reloaders instanceof Set)) store.reloaders = new Set();
+
 function configPath() {
   const base =
     process.env.XDG_CONFIG_HOME ||
