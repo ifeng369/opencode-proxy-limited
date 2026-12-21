@@ -62,6 +62,7 @@ Generated at `~/.config/opencode/model-proxy.json`
     "jev-1.14",
     "beam-contributor"
   ],
+  "unlimitedModels": ["beam-contributor"],
   "updatedAt": "..."
 }
 ```
@@ -75,14 +76,18 @@ those take priority.
 ## How it works
 
 1. On startup the plugin fetches the model list and extracts models whose
-   `go.limited_regions === true`. It refreshes every `refreshIntervalHours`
-   (default 12 hours) and falls back to the cached list if the network request
-   fails.
-2. It registers a `session.http.request` hook. When the model id is in the
+   `go.limited_regions === true`, plus models whose `go.monthly_usage` is `null`
+   (no monthly cap). It refreshes every `refreshIntervalHours` (default 12
+   hours) and falls back to the cached lists if the network request fails.
+2. It registers a `model.transform` that appends plain-text tags to OpenCode Go
+   model names in the picker: `[免费]` when every cost tier has zero input price,
+   `[代理]` for `limited_regions` models, and `[无限]` for models without a
+   monthly usage cap.
+3. It registers a `session.http.request` hook. When the model id is in the
    limited list, the request is rewritten to a loopback relay on `127.0.0.1`.
-3. The relay forwards the original URL, method, headers and body through Bun's
+4. The relay forwards the original URL, method, headers and body through Bun's
    `fetch(..., { proxy })` and streams the response back unchanged.
-4. It also registers `experimental.ws.handshake`. Some OpenAI-style models
+5. It also registers `experimental.ws.handshake`. Some OpenAI-style models
    (the Muse models, `muse-spark-*`, `muse-ember-*`, ...) are called over a
    WebSocket instead of HTTP, where HTTP hooks never fire. For limited models
    the handshake URL is rewritten to a second loopback relay, which connects

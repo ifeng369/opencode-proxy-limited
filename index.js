@@ -89,6 +89,9 @@ const store =
     refreshHours: DEFAULT_REFRESH_HOURS,
     limited: [],
     limitedSet: new Set(),
+    unlimited: [],
+    unlimitedSet: new Set(),
+    reloaders: new Set(),
     relay: null,
     wsRelay: null,
     refs: 0,
@@ -185,6 +188,18 @@ async function fetchModels(proxy) {
   }
 }
 
+async function reloadTransformedModels() {
+  await Promise.all(
+    [...store.reloaders].map(async (reload) => {
+      try {
+        await reload();
+      } catch (e) {
+        log("model reload failed:", e?.message);
+      }
+    }),
+  );
+}
+
 async function refresh() {
   if (store.refreshing) return store.refreshing;
   store.refreshing = (async () => {
@@ -200,29 +215,47 @@ async function refresh() {
       }
     }
 
-    const ids = (data?.data || [])
+    const models = Array.isArray(data?.data) ? data.data : [];
+    const ids = models
       .filter((model) => model?.go?.limited_regions === true)
+      .map((model) => normalizeModelId(model?.id))
+      .filter((id) => typeof id === "string" && id.length > 0);
+    const unlimited = models
+      .filter((model) => model?.go && model.go.monthly_usage === null)
       .map((model) => normalizeModelId(model?.id))
       .filter((id) => typeof id === "string" && id.length > 0);
 
     if (ids.length > 0) {
       store.limited = ids;
       store.limitedSet = new Set(ids);
+      store.unlimited = unlimited;
+      store.unlimitedSet = new Set(unlimited);
       const cfg = readConfig();
       cfg.proxy = store.proxy;
       cfg.refreshIntervalHours = store.refreshHours;
       cfg.limitedModels = ids;
+      cfg.unlimitedModels = unlimited;
       cfg.updatedAt = new Date().toISOString();
       writeConfig(cfg);
       log("limited models:", ids.join(", "));
+      if (unlimited.length > 0) log("unlimited models:", unlimited.join(", "));
+      await reloadTransformedModels();
     } else {
-      const cached = readConfig().limitedModels;
-      if (Array.isArray(cached) && cached.length > 0) {
-        store.limited = cached.filter((id) => typeof id === "string");
+      const cached = readConfig();
+      if (Array.isArray(cached.limitedModels) && cached.limitedModels.length > 0) {
+        store.limited = cached.limitedModels.filter((id) => typeof id === "string");
         store.limitedSet = new Set(store.limited);
         log("using cached limited models:", store.limited.join(", "));
       } else {
         log("no limited models found");
+      }
+      if (Array.isArray(cached.unlimitedModels)) {
+        const cachedUnlimited = cached.unlimitedModels.filter((id) => typeof id === "string");
+        if (cachedUnlimited.length > 0) {
+          store.unlimited = cachedUnlimited;
+          store.unlimitedSet = new Set(cachedUnlimited);
+          log("using cached unlimited models:", cachedUnlimited.join(", "));
+        }
       }
     }
   })().finally(() => {
@@ -690,6 +723,17 @@ function scheduleRefresh() {
 
 let lastResolvedModel = null;
 
+function modelTags(model) {
+  const tiers = Array.isArray(model?.cost) ? model.cost : model?.cost ? [model.cost] : [];
+  const free = tiers.length > 0 && tiers.every((tier) => (tier?.input ?? 0) === 0);
+  const id = normalizeModelId(model?.id);
+  const tags = [];
+  if (free) tags.push("免费");
+  if (store.limitedSet.has(id)) tags.push("代理");
+  if (store.unlimitedSet.has(id)) tags.push("无限");
+  return tags;
+}
+
 function modelIdFrom(modelRef) {
   if (typeof modelRef === "string") return modelRef;
   if (modelRef && typeof modelRef === "object") {
@@ -753,6 +797,29 @@ async function setup(ctx) {
   }
 
   scheduleRefresh();
+
+  const modelReloader = typeof ctx?.model?.reload === "function" ? () => ctx.model.reload() : null;
+  if (modelReloader) store.reloaders.add(modelReloader);
+
+  let tagRegistration;
+  try {
+    tagRegistration = await ctx?.model?.transform?.((editor) => {
+      for (const model of editor.list()) {
+        if (model?.providerID !== "opencode-go") continue;
+        const tags = modelTags(model);
+        const base = String(model.name || model.id).replace(/\s*\[(?:免费|代理|无限)\]/g, "");
+        const name = tags.length > 0 ? `${base} [${tags.join("][")}]` : base;
+        if (name === model.name) continue;
+        editor.update(model.providerID, model.id, (draft) => {
+          draft.name = name;
+        });
+      }
+    });
+    if (tagRegistration) log("registered model tag transform");
+    else log("model.transform unavailable; tags skipped");
+  } catch (e) {
+    log("model.transform registration failed:", e?.message);
+  }
 
   let registration;
   try {
@@ -829,6 +896,12 @@ async function setup(ctx) {
     } catch {
       // Already disposed.
     }
+    try {
+      void tagRegistration?.dispose?.();
+    } catch {
+      // Already disposed.
+    }
+    if (modelReloader) store.reloaders.delete(modelReloader);
     store.refs -= 1;
     if (store.refs > 0) return;
     if (store.timer) clearInterval(store.timer);
